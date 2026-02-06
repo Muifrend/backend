@@ -4,43 +4,48 @@ from fastapi.middleware.cors import CORSMiddleware
 import google.generativeai as genai
 import shutil
 import os
-from pypdf import PdfReader # To read the resume
-import requests
+from pypdf import PdfReader 
 from youdotcom import You
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 import json
 from datetime import datetime
 from youdotcom.models import ContentsFormats
 
+# --- 1. SETUP & CONFIG ---
+load_dotenv()
 DB_FILE = "db.json"
 
-def load_db():
-    try:
-        with open(DB_FILE, "r") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {} # Return empty dict if file doesn't exist
-
-def save_to_db(data):
-    with open(DB_FILE, "w") as f:
-        json.dump(data, f, indent=4)
-load_dotenv()
+# Check keys immediately
+if not os.getenv("GOOGLE_API_KEY"):
+    print("⚠️ WARNING: GOOGLE_API_KEY is missing in .env")
+if not os.getenv("YOU_API_KEY"):
+    print("⚠️ WARNING: YOU_API_KEY is missing in .env")
 
 genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
 
 app = FastAPI()
 
-# Store user data temporarily (or use a DB in a real app)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allows ALL origins (Perfect for Hackathons)
+    allow_origins=["*"], 
     allow_credentials=True,
-    allow_methods=["*"],  # Allows all methods (POST, GET, etc.)
-    allow_headers=["*"],  # Allows all headers
+    allow_methods=["*"], 
+    allow_headers=["*"], 
 )
 
-CURRENT_USER_CONTEXT = {}
+# --- 2. DATABASE HELPERS ---
+def load_db():
+    try:
+        with open(DB_FILE, "r") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+def save_to_db(data):
+    with open(DB_FILE, "w") as f:
+        json.dump(data, f, indent=4)
+
+# --- 3. API ENDPOINTS ---
 
 @app.post("/initialize-agent")
 async def initialize_agent(
@@ -48,125 +53,87 @@ async def initialize_agent(
     experience: str = Form(...),
     resume: UploadFile = File(...)
 ):
-    print("\n" + "="*30)
-    print("🚀 DATA RECEIVED FROM FRONTEND!")
-    print(f"📌 Job Title: {job_title}")
-    print(f"📌 User Notes: {experience}")
-    print(f"📌 Resume Filename: {resume.filename}")
-    print(f"📌 Resume Size: {resume.size} bytes") # If 0, the file is empty
-    print("="*30 + "\n")
-    """
-    Step 1: Receive the User's Job Goal and CV.
-    Step 2: Extract text from the CV so DeepMind can read it.
-    """
+    print(f"\n🚀 Initializing Agent for: {job_title}")
     
-    # 1. SAVE THE PDF LOCALLY
+    # Save PDF Locally
     file_location = f"temp_{resume.filename}"
     with open(file_location, "wb") as buffer:
         shutil.copyfileobj(resume.file, buffer)
         
-    # 2. EXTRACT TEXT FROM PDF (So DeepMind can read it)
+    # Extract Text
     reader = PdfReader(file_location)
     resume_text = ""
     for page in reader.pages:
         resume_text += page.extract_text()
     
-    # 3. SAVE CONTEXT TO MEMORY
-    # We combine the Resume + The "Additional Experience" into one text block
+    # Create Profile String
     full_user_profile = f"""
-    RESUME:
+    RESUME TEXT:
     {resume_text}
     
-    ADDITIONAL USER CONTEXT:
+    USER NOTES:
     {experience}
     """
     
-    # Save to a global variable or file to use later in the "Apply" step
-    CURRENT_USER_CONTEXT["job_title"] = job_title
-    CURRENT_USER_CONTEXT["profile"] = full_user_profile
-    
-    # Clean up the file
-    os.remove(file_location)
-    
-    print(f"Agent initialized for role: {job_title}")
-    
-    return {
-        "status": "success", 
-        "message": "Profile loaded. I am ready to hunt.",
-        "extracted_resume_length": len(resume_text)
+    # SAVE TO DB (Persistent Storage)
+    db = load_db()
+    db["USER_PROFILE"] = {
+        "job_title": job_title,
+        "profile_text": full_user_profile,
+        "updated_at": str(datetime.now())
     }
+    save_to_db(db)
+    
+    # Cleanup
+    if os.path.exists(file_location):
+        os.remove(file_location)
+    
+    return {"status": "success", "message": "Profile saved to database!"}
 
 
 @app.post("/find-jobs")
 def find_jobs(role: str):
     print(f"🔎 Searching for: {role}")
-
-    # Use your environment variable or hardcode for the hackathon
-    api_key = os.getenv("YOUCOM_API_KEY")
-    # api_key = "your-actual-key-here"
-
-    if not api_key:
-        return {"status": "error", "message": "Missing API Key"}
+    
+    # Handles both common variable names
+    api_key = os.getenv("YOU_API_KEY") or os.getenv("YOUCOM_API_KEY")
 
     try:
-        # Initialize the SDK
         with You(api_key) as you:
-            
-            # Use the "Unified" search which is smarter
-            # We add "application" to the query to find actionable pages
+            # Unified search for better relevance
             query = f"{role} intern application (site:greenhouse.io OR site:lever.co OR site:linkedin.com/jobs)"
             
-            print(f"🚀 Sending Query: {query}")
+            res = you.search.unified(query=query, count=10)
             
-            # The SDK handles the request and parsing automatically
-            res = you.search.unified(
-                query=query,
-                count=10
-            )
-
             jobs = []
-            
-            # Check if we got web results
             if res.results and res.results.web:
                 for result in res.results.web:
-                    # Map the SDK object to your frontend's expected format
                     jobs.append({
                         "title": result.title,
-                        "company": extract_company(result.title),
+                        "company": result.title.split("-")[-1].strip() if "-" in result.title else "Unknown",
                         "url": result.url,
-                        # safely get description or empty string
-                        "snippet": getattr(result, 'description', 'No description available')
+                        "snippet": getattr(result, 'description', 'Click for details')
                     })
             
-            print(f"✅ Found {len(jobs)} jobs")
             return {"status": "success", "jobs": jobs}
 
     except Exception as e:
         print(f"❌ SDK Error: {e}")
         return {"status": "error", "message": str(e)}
 
-# (Keep your extract_company helper function at the bottom)
-def extract_company(title):
-    if "-" in title:
-        return title.split("-")[-1].strip()
-    return "Unknown"
 
 @app.post("/get-job-details")
 def get_job_details(url: str):
-    """
-    Visits the job URL and scrapes the full description.
-    Works best on Greenhouse, Lever, and Workday.
-    """
-    print(f"🕷️ Scraping full text from: {url}")
+    print(f"🕷️ Fetching details: {url}")
+    
+    # 1. Check Cache
     db = load_db()
     if url in db and "full_description" in db[url]:
         print(f"📂 Found in cache: {url}")
-        return db[url] # Return saved data immediately!
-    
+        return db[url]
 
-        # 1. Fetch the page HTML
-    print(f"🕷️ SDK Fetching FULL content: {url}")
-    api_key = os.getenv("YOUCOM_API_KEY") 
+    # 2. Fetch with You.com SDK
+    api_key = os.getenv("YOU_API_KEY") or os.getenv("YOUCOM_API_KEY")
     
     try:
         with You(api_key) as you:
@@ -180,20 +147,18 @@ def get_job_details(url: str):
                 full_text = getattr(page, 'markdown', getattr(page, 'text', ''))
 
             if not full_text:
-                full_text = "No content found."
+                full_text = "Content could not be fetched. Please read original link."
 
-            # 2. SAVE TO LOCAL DB
+            # 3. Save to DB
             job_data = {
                 "url": url,
                 "full_description": full_text,
                 "fetched_at": str(datetime.now()),
-                "status": "Viewed" # Mark it as viewed in your tracker
+                "status": "Viewed"
             }
             
-            # Update the specific URL key
             db[url] = job_data
             save_to_db(db)
-            print("💾 Saved to db.json")
 
             return {"status": "success", **job_data}
 
@@ -202,49 +167,60 @@ def get_job_details(url: str):
         return {"status": "error", "message": str(e)}
 
 
-
 class CoverLetterRequest(BaseModel):
-    job_description: str
-    user_resume: str
+    url: str
     company_name: str
     role_title: str
-    
+    job_description: str
+
 @app.post("/generate-cover-letter")
 def generate_cover_letter(request: CoverLetterRequest):
-    print(f"✍️ Asking Gemini to write for {request.company_name}...")
+    
+    # 1. Load Profile from DB
+    db = load_db()
+    if "USER_PROFILE" not in db:
+        return {"status": "error", "message": "❌ No resume found! Please initialize agent first."}
+    
+    user_profile = db["USER_PROFILE"]["profile_text"]
 
-    # 1. Select the Model (Flash is fast/free, Pro is smarter)
-    model = genai.GenerativeModel('gemini-1.5-flash')
-
-    # 2. Construct the Prompt
-    prompt = f"""
-    You are an expert career coach. Write a compelling cover letter.
-    
-    JOB TITLE: {request.role_title}
-    COMPANY: {request.company_name}
-    
-    JOB DESCRIPTION:
-    {request.job_description}
-    
-    MY RESUME:
-    {request.user_resume}
-    
-    INSTRUCTIONS:
-    - Don't use placeholders like [Your Name]. Use the name from the resume.
-    - Keep it professional but energetic.
-    - Explicitly mention 2 skills from the resume that match the job description.
-    - Return the output in clean Markdown format.
-    """
+    print(f"✍️ Writing for {request.company_name}...")
 
     try:
-        # 3. Generate Content
+        # 2. Generate with Gemini 2.5 Flash
+        model = genai.GenerativeModel('gemini-2.5-flash')
+        
+        prompt = f"""
+        You are an expert career coach. Write a compelling cover letter.
+        
+        ROLE: {request.role_title} at {request.company_name}
+        
+        JOB DESCRIPTION:
+        {request.job_description}
+        
+        CANDIDATE PROFILE:
+        {user_profile}
+        
+        INSTRUCTIONS:
+        - Return ONLY the letter in Markdown format.
+        - Do not use placeholders like [Your Name], use the real name from the profile.
+        - Keep it under 250 words.
+        """
+        
         response = model.generate_content(prompt)
-        
-        # 4. Extract Text
         letter = response.text
-        
+
+        # 3. Update DB Entry
+        if request.url in db:
+            db[request.url].update({
+                "status": "Cover Letter Generated",
+                "generated_cover_letter": letter,
+                "applied_at": str(datetime.now())
+            })
+            save_to_db(db)
+
         return {"status": "success", "cover_letter": letter}
 
     except Exception as e:
-        print(f"❌ Gemini Error: {e}")
+        print(f"❌ Error: {e}")
         return {"status": "error", "message": str(e)}
+    
